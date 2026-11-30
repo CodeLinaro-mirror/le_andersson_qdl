@@ -3,11 +3,11 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 /*
- * Unit tests for the Firehose XML response parsers. They are file-local
- * in firehose.c, so the module is #included directly. Only the response
- * parsers are exercised; the rest of firehose.c (and its device / vip /
- * ufs dependencies) is dropped at link time via --gc-sections, so only
- * the ux_* logging stubs are needed.
+ * Unit tests for the Firehose XML response parsers and the <program> slice
+ * detection. They are file-local in firehose.c, so the module is #included
+ * directly. Only those helpers are exercised; the rest of firehose.c (and its
+ * device / vip / ufs dependencies) is dropped at link time via --gc-sections,
+ * so only the ux_* logging stubs are needed.
  */
 #include <setjmp.h>
 #include <stdarg.h>
@@ -259,6 +259,109 @@ static void test_getstorageinfo_invalid_json_bad_numbers(void **state)
 	}
 }
 
+/* --- firehose_program_is_slice --- */
+
+static void prog(struct list_head *ops, struct firehose_op *op, const char *filename,
+		 unsigned int file_offset, unsigned int num_sectors)
+{
+	memset(op, 0, sizeof(*op));
+	op->type = FIREHOSE_OP_PROGRAM;
+	op->filename = filename;
+	op->file_offset = file_offset;
+	op->num_sectors = num_sectors;
+	list_append(ops, &op->node);
+}
+
+static void test_slice_followed_by_later_slice(void **state)
+{
+	struct firehose_op a, b, c;
+	struct list_head ops;
+	(void)state;
+
+	list_init(&ops);
+	prog(&ops, &a, "disk.img", 0, 6);
+	prog(&ops, &b, "disk.img", 512, 161);
+	prog(&ops, &c, "disk.img", 66048, 73);
+
+	assert_true(firehose_program_is_slice(&ops, &a, 4096));
+	assert_true(firehose_program_is_slice(&ops, &b, 4096));
+	/* Nothing writes past the last slice, so its leftover data is lost */
+	assert_false(firehose_program_is_slice(&ops, &c, 4096));
+}
+
+static void test_slice_order_independent(void **state)
+{
+	struct firehose_op a, b;
+	struct list_head ops;
+	(void)state;
+
+	list_init(&ops);
+	prog(&ops, &b, "disk.img", 512, 161);
+	prog(&ops, &a, "disk.img", 0, 6);
+
+	assert_true(firehose_program_is_slice(&ops, &a, 4096));
+	assert_false(firehose_program_is_slice(&ops, &b, 4096));
+}
+
+static void test_slice_other_file(void **state)
+{
+	struct firehose_op a, b;
+	struct list_head ops;
+	(void)state;
+
+	list_init(&ops);
+	prog(&ops, &a, "disk.img", 0, 6);
+	prog(&ops, &b, "other.img", 512, 161);
+
+	assert_false(firehose_program_is_slice(&ops, &a, 4096));
+}
+
+static void test_slice_contained_entry(void **state)
+{
+	struct firehose_op a, b;
+	struct list_head ops;
+	(void)state;
+
+	list_init(&ops);
+	prog(&ops, &a, "disk.img", 0, 100);
+	/* Rewrites part of a, but nothing past its end */
+	prog(&ops, &b, "disk.img", 10, 20);
+
+	assert_false(firehose_program_is_slice(&ops, &a, 4096));
+	assert_true(firehose_program_is_slice(&ops, &b, 4096));
+}
+
+static void test_slice_rest_of_file(void **state)
+{
+	struct firehose_op a, b;
+	struct list_head ops;
+	(void)state;
+
+	list_init(&ops);
+	prog(&ops, &a, "disk.img", 0, 6);
+	/* No num_partition_sectors: writes the rest of the file */
+	prog(&ops, &b, "disk.img", 6, 0);
+
+	assert_true(firehose_program_is_slice(&ops, &a, 4096));
+}
+
+static void test_slice_sector_sizes(void **state)
+{
+	struct firehose_op a, b;
+	struct list_head ops;
+	(void)state;
+
+	list_init(&ops);
+	/* a covers bytes [0, 8 KiB), b covers [4 KiB, 6 KiB): nothing past a */
+	prog(&ops, &a, "disk.img", 0, 2);
+	a.sector_size = 4096;
+	prog(&ops, &b, "disk.img", 8, 4);
+	b.sector_size = 512;
+
+	assert_false(firehose_program_is_slice(&ops, &a, 4096));
+	assert_true(firehose_program_is_slice(&ops, &b, 4096));
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -273,6 +376,12 @@ int main(void)
 		cmocka_unit_test(test_getstorageinfo_invalid_json),
 		cmocka_unit_test(test_getstorageinfo_invalid_json_scope),
 		cmocka_unit_test(test_getstorageinfo_invalid_json_bad_numbers),
+		cmocka_unit_test(test_slice_followed_by_later_slice),
+		cmocka_unit_test(test_slice_order_independent),
+		cmocka_unit_test(test_slice_other_file),
+		cmocka_unit_test(test_slice_contained_entry),
+		cmocka_unit_test(test_slice_rest_of_file),
+		cmocka_unit_test(test_slice_sector_sizes),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);

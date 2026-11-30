@@ -1092,6 +1092,8 @@ static int firehose_program_skipblock(struct qdl_device *qdl,
 
 static int firehose_program(struct qdl_device *qdl, struct firehose_op *program)
 {
+	uint64_t file_size;
+	uint64_t file_offset;
 	unsigned int num_sectors;
 	unsigned int sector_size;
 	unsigned int zlp_timeout = 10000;
@@ -1132,7 +1134,22 @@ static int firehose_program(struct qdl_device *qdl, struct firehose_op *program)
 	}
 
 	if (!program->sparse) {
-		num_sectors = (qdl_file_getsize(&file) + sector_size - 1) / sector_size;
+		/*
+		 * Only the part of the image from file_sector_offset onwards is
+		 * written; if there is none, there is nothing to program.
+		 */
+		file_size = qdl_file_getsize(&file);
+		file_offset = (uint64_t)program->file_offset * sector_size;
+		if (!file_size) {
+			ux_warnx("%s is empty, skipping %s", program->filename, program->label);
+			qdl_file_close(&file);
+			return 0;
+		}
+		if (file_offset >= file_size) {
+			ux_err("file_sector_offset beyond end of %s\n", program->filename);
+			goto err_close_fd;
+		}
+		num_sectors = (file_size - file_offset + sector_size - 1) / sector_size;
 
 		if (program->num_sectors && num_sectors > program->num_sectors) {
 			ux_warnx("%s too big for %s, truncated to %u bytes",

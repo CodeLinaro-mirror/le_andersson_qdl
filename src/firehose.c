@@ -1090,8 +1090,54 @@ static int firehose_program_skipblock(struct qdl_device *qdl,
 	return 0;
 }
 
-static int firehose_program(struct qdl_device *qdl, struct firehose_op *program)
+/*
+ * firehose_program_is_slice() - check if the rest of @program's image is
+ * written by another <program> entry
+ *
+ * An image is often split across several <program> entries, each selecting
+ * one slice of it with file_sector_offset and num_partition_sectors, e.g. a
+ * sparse disk image split into its runs of data. Data beyond the end of such
+ * a slice is expected, as another entry writes it. Data is only really
+ * truncated if no other entry for the same file writes anything past the end
+ * of this one.
+ *
+ * Entries without num_partition_sectors write the rest of the file, so they
+ * count as writing past the end of any other entry.
+ */
+static bool firehose_program_is_slice(struct list_head *ops,
+				      struct firehose_op *program,
+				      unsigned int default_sector_size)
 {
+	unsigned int sector_size;
+	struct firehose_op *op;
+	uint64_t end;
+
+	sector_size = program->sector_size ? : default_sector_size;
+	end = ((uint64_t)program->file_offset + program->num_sectors) * sector_size;
+
+	list_for_each_entry(op, ops, node) {
+		if (op == program || op->type != FIREHOSE_OP_PROGRAM || op->sparse)
+			continue;
+		if (!op->filename || op->zip != program->zip ||
+		    strcmp(op->filename, program->filename))
+			continue;
+
+		if (!op->num_sectors)
+			return true;
+
+		sector_size = op->sector_size ? : default_sector_size;
+		if (((uint64_t)op->file_offset + op->num_sectors) * sector_size > end)
+			return true;
+	}
+
+	return false;
+}
+
+static int firehose_program(struct qdl_device *qdl, struct list_head *ops,
+			    struct firehose_op *program)
+{
+	uint64_t file_size;
+	uint64_t file_offset;
 	unsigned int num_sectors;
 	unsigned int sector_size;
 	unsigned int zlp_timeout = 10000;
@@ -1132,12 +1178,28 @@ static int firehose_program(struct qdl_device *qdl, struct firehose_op *program)
 	}
 
 	if (!program->sparse) {
-		num_sectors = (qdl_file_getsize(&file) + sector_size - 1) / sector_size;
+		/*
+		 * Only the part of the image from file_sector_offset onwards is
+		 * written; if there is none, there is nothing to program.
+		 */
+		file_size = qdl_file_getsize(&file);
+		file_offset = (uint64_t)program->file_offset * sector_size;
+		if (!file_size) {
+			ux_warnx("%s is empty, skipping %s", program->filename, program->label);
+			qdl_file_close(&file);
+			return 0;
+		}
+		if (file_offset >= file_size) {
+			ux_err("file_sector_offset beyond end of %s\n", program->filename);
+			goto err_close_fd;
+		}
+		num_sectors = (file_size - file_offset + sector_size - 1) / sector_size;
 
 		if (program->num_sectors && num_sectors > program->num_sectors) {
-			ux_warnx("%s too big for %s, truncated to %u bytes",
-				 program->filename, program->label,
-				 program->num_sectors * sector_size);
+			if (!firehose_program_is_slice(ops, program, qdl->sector_size))
+				ux_warnx("%s too big for %s, truncated to %u bytes",
+					 program->filename, program->label,
+					 program->num_sectors * sector_size);
 			num_sectors = program->num_sectors;
 		}
 	}
@@ -1912,7 +1974,7 @@ static int firehose_execute_ops(struct qdl_device *qdl, struct list_head *ops)
 			}
 			break;
 		case FIREHOSE_OP_PROGRAM:
-			ret = firehose_program(qdl, op);
+			ret = firehose_program(qdl, ops, op);
 			if (ret < 0)
 				return ret;
 			break;
